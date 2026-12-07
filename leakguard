@@ -1,0 +1,1173 @@
+#!/usr/bin/env bash
+# LeakGuard - stop IP, IPv6, DNS and WebRTC leaks while you use a VPN (Kali / Debian)
+# Copyright (C) 2026 Yuvraj
+# License: GPL-3.0-or-later (see LICENSE)
+#
+# Usage: sudo leakguard [on|off|status|info|check|firefox|menu] [--lang en|hi]
+#
+# LeakGuard does NOT start or stop your VPN. You do that yourself.
+#   sudo leakguard on -> turn VPN ON -> sudo leakguard status
+#   finish: close browser -> turn VPN OFF -> sudo leakguard off
+#
+# shellcheck disable=SC1090,SC2034,SC2005
+
+VERSION="0.1.0"
+STATE_DIR="/var/lib/leakguard"
+STATE="$STATE_DIR/state.env"
+ENDPOINTS_FILE="$STATE_DIR/endpoints"
+IPT_BAK="$STATE_DIR/iptables.v4.bak"
+IP6T_BAK="$STATE_DIR/ip6tables.v6.bak"
+CONF="/etc/leakguard.conf"
+HOSTS_TAG="# leakguard-managed"
+LANG_CODE="en"
+CMD=""
+
+ESSENTIAL=(ip iptables ip6tables iptables-save iptables-restore ip6tables-save ip6tables-restore sysctl getent curl awk sed)
+OPTIONAL=(nmcli hostnamectl timedatectl openvpn firefox-esr brave-browser chromium torbrowser-launcher)
+
+if [[ -t 1 ]]; then
+  R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'
+  C=$'\e[36m'; M=$'\e[35m'; DIM=$'\e[2m'
+else
+  R=""; G=""; Y=""; B=""; N=""; C=""; M=""; DIM=""
+fi
+
+# ------------------------------------------------------------------ texts (en / hi)
+declare -A EN HI
+
+EN[tagline]="VPN leak protection for Kali / Debian"
+HI[tagline]="Kali / Debian ke liye VPN leak protection"
+EN[disclaimer]="Use only on systems and networks you own or may test. LeakGuard reduces leaks. It does NOT make you fully anonymous."
+HI[disclaimer]="Sirf apne ya permission wale system/network par use karo. LeakGuard leak kam karta hai. Ye tumhe poori tarah anonymous NAHI banata."
+
+EN[need_root]="Run as root: sudo leakguard %s"
+HI[need_root]="Root se chalao: sudo leakguard %s"
+EN[deps_ess]="Essential tools:"
+HI[deps_ess]="Zaroori tools:"
+EN[deps_opt]="Optional tools:"
+HI[deps_opt]="Optional tools:"
+EN[deps_ok]="All essential tools found. LeakGuard can continue."
+HI[deps_ok]="Saare zaroori tools mil gaye. LeakGuard aage chal sakta hai."
+EN[deps_missing]="Missing required tools: %s"
+HI[deps_missing]="Ye zaroori tools nahi mile: %s"
+EN[deps_install_q]="Install the missing packages now with apt?"
+HI[deps_install_q]="Missing packages abhi apt se install karun?"
+EN[ok_word]="Ok"
+HI[ok_word]="Ok"
+EN[miss_word]="Missing"
+HI[miss_word]="Missing"
+
+EN[active_already]="LeakGuard is already ON (or half-finished). First run: sudo leakguard off   (check: sudo leakguard status)"
+HI[active_already]="LeakGuard pehle se ON (ya adhura) hai. Pehle chalao: sudo leakguard off   (check: sudo leakguard status)"
+EN[old_anon]="The old 'anon' script is still ON. Run: sudo anon off   (then remove it) and try again."
+HI[old_anon]="Purani 'anon' script abhi ON hai. Chalao: sudo anon off   (fir use hata do) aur dobara try karo."
+EN[vpn_running]="A VPN is already running. Turn it OFF first, then run: sudo leakguard on"
+HI[vpn_running]="VPN pehle se chal raha hai. Pehle use band karo, fir chalao: sudo leakguard on"
+EN[iface_prompt]="WiFi interface"
+HI[iface_prompt]="WiFi interface"
+EN[iface_missing]="Interface '%s' not found (check with: ip a)"
+HI[iface_missing]="Interface '%s' nahi mila (ip a se dekho)"
+EN[questions]="Questions (press Enter to use the [default])"
+HI[questions]="Sawaal (Enter dabane par [default] lagega)"
+
+EN[q_mac]="Randomize MAC address?"
+HI[q_mac]="MAC address random karun?"
+EN[h_mac]="Hint: hides your device ID from the local router/WiFi only. Websites never see it. May fail on routers with MAC filtering. WiFi reconnects."
+HI[h_mac]="Hint: sirf local router/WiFi se device ID chhupti hai. Websites ko MAC kabhi nahi dikhta. MAC filtering wale router par dikkat ho sakti hai. WiFi reconnect hoga."
+EN[q_host]="Randomize hostname?"
+HI[q_host]="Hostname random karun?"
+EN[h_host]="Hint: your PC name (for example 'kali') is sent to the router. A random name hides that you use Kali."
+HI[h_host]="Hint: tumhare PC ka naam (jaise 'kali') router ko jaata hai. Random naam se Kali use karna chhupta hai."
+EN[q_v6]="Disable IPv6?"
+HI[q_v6]="IPv6 band karun?"
+EN[h_v6]="Hint: most VPNs tunnel only IPv4. Real IPv6 traffic would leak your ISP address."
+HI[h_v6]="Hint: zyadatar VPN sirf IPv4 tunnel karte hain. Asli IPv6 traffic se ISP ka address leak hota hai."
+EN[q_fw]="Enable the kill switch (firewall)?"
+HI[q_fw]="Kill switch (firewall) lagaun?"
+EN[h_fw]="Hint: blocks all traffic except the VPN server. If the VPN drops, nothing leaks. Your LAN (router, printer) is blocked too."
+HI[h_fw]="Hint: VPN server ke alawa sab traffic block. VPN gire to bhi leak nahi hota. LAN (router, printer) bhi band ho jaata hai."
+EN[q_tz]="Set timezone to UTC while ON?"
+HI[q_tz]="ON ke time timezone UTC kar dun?"
+EN[h_tz]="Hint: your IP says one country but your clock says India. That mismatch is a fingerprint. Restored on OFF."
+HI[h_tz]="Hint: IP kisi aur desh ka aur ghadi India ki, ye mismatch khud ek fingerprint hai. OFF par wapas ho jayega."
+EN[q_browser]="Which browser will you use?"
+HI[q_browser]="Kaunsa browser use karoge?"
+EN[b_other_name]="Other / skip"
+HI[b_other_name]="Koi aur / skip"
+
+EN[b_tor]="Tor Browser already blocks WebRTC leaks and reduces fingerprinting. LeakGuard does nothing here.\n   Tips: do not maximize the window, do not add extensions, do not log in to personal accounts."
+HI[b_tor]="Tor Browser WebRTC leak pehle se rokta hai aur fingerprint kam karta hai. LeakGuard yahan kuch nahi karega.\n   Tips: window maximize mat karo, extension mat daalo, personal account mein login mat karo."
+EN[b_brave]="WebRTC fix: APPLIED by LeakGuard (policy file).\n   Fingerprint: open Brave Shields and set 'Block fingerprinting' to Strict. LeakGuard cannot do this for you.\n   Restart Brave fully, then open brave://policy to check."
+HI[b_brave]="WebRTC fix: LeakGuard LAGAYEGA (policy file).\n   Fingerprint: Brave Shields kholo aur 'Block fingerprinting' Strict karo. Ye LeakGuard tumhare liye nahi kar sakta.\n   Brave poora band karke dobara kholo, fir brave://policy mein check karo."
+EN[b_chrome]="WebRTC fix: APPLIED by LeakGuard (policy file).\n   Fingerprint: Chrome/Chromium cannot hide it. For fingerprint protection use Tor Browser or the Firefox profile (option 4).\n   Restart the browser fully, then open chrome://policy to check."
+HI[b_chrome]="WebRTC fix: LeakGuard LAGAYEGA (policy file).\n   Fingerprint: Chrome/Chromium ise chhupa nahi sakta. Fingerprint ke liye Tor Browser ya Firefox profile (option 4) use karo.\n   Browser poora band karke dobara kholo, fir chrome://policy mein check karo."
+EN[b_firefox]="WebRTC fix and fingerprint protection: APPLIED in a separate Firefox profile (your normal profile is not touched).\n   Start it with: sudo leakguard firefox\n   WebRTC is fully off in that profile, so video calls will not work."
+HI[b_firefox]="WebRTC fix aur fingerprint protection: alag Firefox profile mein LAGEGA (tumhara normal profile nahi chhuega).\n   Chalane ke liye: sudo leakguard firefox\n   Us profile mein WebRTC poora band hai, to video call nahi chalegi."
+EN[b_other]="No browser changes. Use Tor Browser, or turn WebRTC off in your browser yourself and test at browserleaks.com/webrtc."
+HI[b_other]="Browser mein koi badlav nahi. Tor Browser use karo, ya browser mein WebRTC khud band karo aur browserleaks.com/webrtc par test karo."
+
+EN[vpn_title]="VPN server details (needed for the kill switch)"
+HI[vpn_title]="VPN server details (kill switch ke liye zaroori)"
+EN[vpn_path]="Path of your .ovpn file (empty = type details by hand)"
+HI[vpn_path]=".ovpn file ka path (khali = manually daalunga)"
+EN[vpn_nofile]="File not found: %s"
+HI[vpn_nofile]="File nahi mili: %s"
+EN[vpn_proxy]="The .ovpn uses http-proxy. Traffic goes to the proxy, so the firewall rules may need changes."
+HI[vpn_proxy]=".ovpn mein http-proxy hai. Traffic proxy ko jaayega, to firewall rules badalne pad sakte hain."
+EN[vpn_nores]="Could not resolve: %s"
+HI[vpn_nores]="Resolve nahi hua: %s"
+EN[vpn_list]="VPN server (ip proto port):"
+HI[vpn_list]="VPN server (ip proto port):"
+EN[vpn_right]="Are these correct?"
+HI[vpn_right]="Ye sahi hain?"
+EN[vpn_host]="VPN server IP or hostname"
+HI[vpn_host]="VPN server IP ya hostname"
+EN[vpn_port]="Port [1194]"
+HI[vpn_port]="Port [1194]"
+EN[vpn_proto]="Protocol tcp/udp [udp]"
+HI[vpn_proto]="Protocol tcp/udp [udp]"
+
+EN[sum_title]="This will happen"
+HI[sum_title]="Ye hone wala hai"
+EN[sum_iface]="Interface: %s"
+HI[sum_iface]="Interface: %s"
+EN[sum_mac_y]="MAC address will be randomized (WiFi reconnects)"
+HI[sum_mac_y]="MAC address random hoga (WiFi reconnect hoga)"
+EN[sum_mac_n]="MAC address stays the same"
+HI[sum_mac_n]="MAC address nahi badlega"
+EN[sum_host_y]="Hostname will be randomized"
+HI[sum_host_y]="Hostname random hoga"
+EN[sum_host_n]="Hostname stays the same"
+HI[sum_host_n]="Hostname nahi badlega"
+EN[sum_v6_y]="IPv6 will be disabled (sysctl + NetworkManager)"
+HI[sum_v6_y]="IPv6 band hoga (sysctl + NetworkManager)"
+EN[sum_v6_n]="IPv6 is not touched"
+HI[sum_v6_n]="IPv6 nahi chhuega"
+EN[sum_fw_y]="Kill switch: everything blocked except VPN server, DHCP, localhost and tun\n    (router/LAN, printer, hotspot are blocked; DNS on WiFi is blocked too)"
+HI[sum_fw_y]="Kill switch: VPN server, DHCP, localhost aur tun ke alawa sab block\n    (router/LAN, printer, hotspot band; WiFi par DNS bhi block)"
+EN[sum_fw_n]="No firewall (DNS/IP leaks are possible)"
+HI[sum_fw_n]="Firewall nahi lagega (DNS/IP leak ka risk rahega)"
+EN[sum_tz_y]="Timezone will be set to UTC"
+HI[sum_tz_y]="Timezone UTC hoga"
+EN[sum_tz_n]="Timezone is not changed"
+HI[sum_tz_n]="Timezone nahi badlega"
+EN[sum_br]="Browser: %s"
+HI[sum_br]="Browser: %s"
+EN[sum_nm_warn]="NetworkManager connection not found. You may have to reconnect by hand."
+HI[sum_nm_warn]="NetworkManager connection nahi mila. Reconnect khud karna pad sakta hai."
+EN[proceed]="Continue?"
+HI[proceed]="Aage badhun?"
+EN[cancelled]="Cancelled. Nothing was changed."
+HI[cancelled]="Cancel. Kuch nahi badla."
+
+EN[a_host]="Hostname: %s -> %s"
+HI[a_host]="Hostname: %s -> %s"
+EN[a_mac]="MAC: %s -> %s"
+HI[a_mac]="MAC: %s -> %s"
+EN[a_mac_warn]="MAC did not change (now: %s). NetworkManager may be overriding it."
+HI[a_mac_warn]="MAC badla nahi (abhi: %s). NetworkManager override kar raha ho sakta hai."
+EN[a_v6]="IPv6 is off"
+HI[a_v6]="IPv6 band hai"
+EN[a_v6_warn]="A global IPv6 address is still visible. Run: sudo leakguard status"
+HI[a_v6_warn]="Abhi bhi global IPv6 address dikh raha hai. Chalao: sudo leakguard status"
+EN[a_tz]="Timezone: %s -> UTC"
+HI[a_tz]="Timezone: %s -> UTC"
+EN[a_br]="Browser protection applied: %s"
+HI[a_br]="Browser protection laga: %s"
+EN[a_br_none]="Browser: no change needed"
+HI[a_br_none]="Browser: koi badlav nahi chahiye"
+EN[a_fw]="Kill switch is ON"
+HI[a_fw]="Kill switch ON hai"
+EN[reconnecting]="Reconnecting WiFi..."
+HI[reconnecting]="WiFi reconnect ho raha hai..."
+EN[recon_fail]="No internet after reconnect"
+HI[recon_fail]="Reconnect ke baad internet nahi mila"
+EN[fail_host]="Could not set hostname"
+HI[fail_host]="Hostname set nahi hua"
+EN[fail_mac]="MAC change failed (the driver may not allow it)"
+HI[fail_mac]="MAC change fail (driver allow nahi karta?)"
+EN[fail_bak]="Firewall backup failed"
+HI[fail_bak]="Firewall backup fail"
+EN[fail_fw]="Firewall error"
+HI[fail_fw]="Firewall lagane mein error"
+EN[fail_br]="Could not apply the browser protection"
+HI[fail_br]="Browser protection lag nahi paya"
+EN[fail_ctrlc]="Ctrl+C pressed"
+HI[fail_ctrlc]="Ctrl+C dabaya"
+EN[rollback]="%s. Restoring everything (rollback)..."
+HI[rollback]="%s. Sab kuch wapas kar raha hoon (rollback)..."
+
+EN[on_done]="LeakGuard is ON."
+HI[on_done]="LeakGuard ON ho gaya."
+EN[next_vpn]="Now turn ON your VPN (Network settings, or openvpn in a terminal)."
+HI[next_vpn]="Ab apna VPN ON karo (Network settings se, ya terminal mein openvpn)."
+EN[next_status]="Then check:        sudo leakguard status"
+HI[next_status]="Fir check karo:   sudo leakguard status"
+EN[next_firefox]="Hardened Firefox: sudo leakguard firefox"
+HI[next_firefox]="Hardened Firefox: sudo leakguard firefox"
+EN[next_off]="When you finish:  close the browser -> turn the VPN OFF -> sudo leakguard off"
+HI[next_off]="Kaam khatam:      browser band -> VPN OFF -> sudo leakguard off"
+EN[note_terminal]="Note: open a new terminal to see the new hostname in the prompt."
+HI[note_terminal]="Note: naya hostname prompt mein dekhne ke liye naya terminal kholo."
+
+EN[off_nostate]="No saved state found (LeakGuard is not ON)."
+HI[off_nostate]="Koi saved state nahi mila (LeakGuard ON nahi hai)."
+EN[off_fw_drop]="But the firewall is on DROP."
+HI[off_fw_drop]="Par firewall DROP par hai."
+EN[off_fw_q]="Reset the firewall and allow everything?"
+HI[off_fw_q]="Firewall reset karke sab allow kar doon?"
+EN[off_fw_done]="Firewall reset"
+HI[off_fw_done]="Firewall reset ho gaya"
+EN[off_vpn]="A VPN is still running. It is better to turn it OFF first."
+HI[off_vpn]="VPN abhi chal raha hai. Better hai pehle use band karo."
+EN[off_cont]="Turn OFF anyway? (the tunnel will break)"
+HI[off_cont]="Phir bhi OFF karun? (tunnel toot jayega)"
+EN[off_wait]="Restoring everything..."
+HI[off_wait]="Sab kuch wapas kar raha hoon..."
+EN[off_done]="LeakGuard is OFF. Everything is back to normal."
+HI[off_done]="LeakGuard OFF. Sab normal ho gaya."
+EN[cancel]="Cancelled."
+HI[cancel]="Cancel."
+EN[r_fw]="Firewall restored"
+HI[r_fw]="Firewall purane rules par wapas"
+EN[r_v6]="IPv6 enabled again"
+HI[r_v6]="IPv6 wapas chalu"
+EN[r_host]="Hostname restored: %s"
+HI[r_host]="Hostname wapas: %s"
+EN[r_mac]="MAC restored: %s"
+HI[r_mac]="MAC wapas: %s"
+EN[r_tz]="Timezone restored: %s"
+HI[r_tz]="Timezone wapas: %s"
+EN[r_br]="Browser policy removed"
+HI[r_br]="Browser policy hata di"
+EN[r_recon_fail]="Internet did not come back yet. Try: nmcli con up \"%s\""
+HI[r_recon_fail]="Internet abhi wapas nahi aaya. Try karo: nmcli con up \"%s\""
+
+EN[s_title]="LEAKGUARD STATUS"
+HI[s_title]="LEAKGUARD STATUS"
+EN[s_mode_on]="Mode: ON (since %s)"
+HI[s_mode_on]="Mode: ON (%s se)"
+EN[s_mode_off]="Mode: OFF (LeakGuard has not changed anything)"
+HI[s_mode_off]="Mode: OFF (LeakGuard ne kuch change nahi kiya)"
+EN[s_iface]="Interface: %s"
+HI[s_iface]="Interface: %s"
+EN[s_vpn]="VPN"
+HI[s_vpn]="VPN"
+EN[s_tun_up]="Tunnel is up (%s)"
+HI[s_tun_up]="Tunnel up hai (%s)"
+EN[s_route_ok]="Traffic goes through the tunnel"
+HI[s_route_ok]="Traffic tunnel se ja raha hai"
+EN[s_route_bad]="Traffic is NOT going through the tunnel (check: ip route)"
+HI[s_route_bad]="Traffic tunnel se nahi ja raha (check karo: ip route)"
+EN[s_tun_none]="VPN is not connected (no tun device)"
+HI[s_tun_none]="VPN connected nahi hai (tun device nahi mila)"
+EN[s_ip]="IP"
+HI[s_ip]="IP"
+EN[s_ip4_srv]="Public IPv4: %s (the VPN server)"
+HI[s_ip4_srv]="Public IPv4: %s (VPN server wala)"
+EN[s_ip4_diff]="Public IPv4: %s - differs from the VPN server IP (normal for some providers). Check that it is not your ISP address."
+HI[s_ip4_diff]="Public IPv4: %s - VPN server IP se alag hai (kuch providers mein normal). Verify karo ki ye ISP ka IP nahi hai."
+EN[s_ip4_none]="Could not get IPv4 (internet or DNS problem, see DNS below)"
+HI[s_ip4_none]="IPv4 nahi mila (internet ya DNS dikkat, neeche DNS dekho)"
+EN[s_ip4_wait]="IPv4 check runs after the VPN is connected"
+HI[s_ip4_wait]="IPv4 check VPN connect hone par hoga"
+EN[s_ip6_ok]="IPv6 request failed (IPv6 is off, good)"
+HI[s_ip6_ok]="IPv6 request fail hui (band hai, sahi hai)"
+EN[s_ip6_leak]="IPv6 LEAK: %s"
+HI[s_ip6_leak]="IPv6 LEAK: %s"
+EN[s_g6_none]="No global IPv6 address"
+HI[s_g6_none]="Koi global IPv6 address nahi"
+EN[s_g6_bad]="%s has a global IPv6 address"
+HI[s_g6_bad]="%s par global IPv6 address hai"
+EN[s_dns]="DNS"
+HI[s_dns]="DNS"
+EN[s_ns]="nameserver: %s"
+HI[s_ns]="nameserver: %s"
+EN[s_dns_ok]="DNS resolves"
+HI[s_dns_ok]="DNS resolve ho raha hai"
+EN[s_dns_router]="DNS goes to your router/ISP (%s). It can leak without the kill switch."
+HI[s_dns_router]="DNS router/ISP ka lag raha hai (%s). Kill switch ke bina leak ho sakta hai."
+EN[s_dns_fail]="DNS failed. The VPN may not push DNS, or the system is not using it.\n       (A VPN made in Network settings normally sets DNS by itself.)\n       Fix 1 (openvpn in terminal): add to the .ovpn file:  script-security 2\n                                    up /etc/openvpn/update-resolv-conf\n                                    down /etc/openvpn/update-resolv-conf\n       Fix 2: nmcli con mod \"<WIFI_NAME>\" ipv4.dns 1.1.1.1 ipv4.ignore-auto-dns yes\n              (goes through the tunnel; undo later with: ipv4.dns \"\" ipv4.ignore-auto-dns no)"
+HI[s_dns_fail]="DNS fail. VPN DNS push nahi kar raha ya system use nahi kar raha.\n       (Network settings wale VPN mein DNS aam taur par khud set hota hai.)\n       Fix 1 (terminal wala openvpn): .ovpn mein add karo:  script-security 2\n                                    up /etc/openvpn/update-resolv-conf\n                                    down /etc/openvpn/update-resolv-conf\n       Fix 2: nmcli con mod \"<WIFI_NAME>\" ipv4.dns 1.1.1.1 ipv4.ignore-auto-dns yes\n              (tunnel se jaayega; baad mein hatane ke liye: ipv4.dns \"\" ipv4.ignore-auto-dns no)"
+EN[s_dns_wait]="DNS check runs after the VPN is connected"
+HI[s_dns_wait]="DNS check VPN connect hone par hoga"
+EN[s_fwt]="Firewall / IPv6 settings"
+HI[s_fwt]="Firewall / IPv6 settings"
+EN[s_fw_on]="Kill switch is ON (IPv4 OUTPUT is DROP)"
+HI[s_fw_on]="Kill switch ON hai (IPv4 OUTPUT DROP)"
+EN[s_fw_off]="No kill switch (IPv4 OUTPUT is ACCEPT)"
+HI[s_fw_off]="Kill switch nahi hai (IPv4 OUTPUT ACCEPT)"
+EN[s_fw6_on]="IPv6 firewall is DROP"
+HI[s_fw6_on]="IPv6 firewall DROP hai"
+EN[s_fw6_off]="IPv6 firewall is not DROP"
+HI[s_fw6_off]="IPv6 firewall DROP nahi hai"
+EN[s_v6sys_on]="IPv6 is off in sysctl"
+HI[s_v6sys_on]="IPv6 sysctl se band hai"
+EN[s_v6sys_off]="IPv6 is not off in sysctl"
+HI[s_v6sys_off]="IPv6 sysctl se band nahi hai"
+EN[s_reboot]="State says ON but the firewall is gone (maybe a reboot). Run 'sudo leakguard off' and then 'on' again."
+HI[s_reboot]="State ON hai par firewall nahi mila (shayad reboot hua). 'sudo leakguard off' karke dobara 'on' karo."
+EN[s_macname]="MAC / Hostname / Timezone"
+HI[s_macname]="MAC / Hostname / Timezone"
+EN[s_mac]="MAC      : %s"
+HI[s_mac]="MAC      : %s"
+EN[s_host]="Hostname : %s"
+HI[s_host]="Hostname : %s"
+EN[s_tz]="Timezone : %s"
+HI[s_tz]="Timezone : %s"
+EN[s_orig]="(original: %s)"
+HI[s_orig]="(original: %s)"
+EN[s_browser]="Browser"
+HI[s_browser]="Browser"
+EN[s_br_tor]="Tor Browser: nothing to do, it handles WebRTC and fingerprint itself"
+HI[s_br_tor]="Tor Browser: kuch karna nahi, WebRTC aur fingerprint wo khud sambhalta hai"
+EN[s_br_pol]="Policy file in place: %s"
+HI[s_br_pol]="Policy file lagi hui hai: %s"
+EN[s_br_nopol]="Policy file missing: %s"
+HI[s_br_nopol]="Policy file nahi mili: %s"
+EN[s_br_fp_brave]="Fingerprint: set Brave Shields 'Block fingerprinting' to Strict (manual)"
+HI[s_br_fp_brave]="Fingerprint: Brave Shields mein 'Block fingerprinting' Strict karo (manual)"
+EN[s_br_fp_chrome]="Fingerprint: Chrome/Chromium cannot hide it. Use Tor Browser or the Firefox profile"
+HI[s_br_fp_chrome]="Fingerprint: Chrome/Chromium chhupa nahi sakta. Tor Browser ya Firefox profile use karo"
+EN[s_br_ff]="Firefox profile ready. Start it with: sudo leakguard firefox"
+HI[s_br_ff]="Firefox profile ready. Chalane ke liye: sudo leakguard firefox"
+EN[s_br_other]="No browser protection was chosen. Test your browser yourself."
+HI[s_br_other]="Browser protection nahi chuna. Browser ko khud test karo."
+EN[s_tests]="Test pages (open them in the browser you will use):"
+HI[s_tests]="Test pages (jo browser use karoge usme kholo):"
+EN[s_all_ok]="No leak found."
+HI[s_all_ok]="Koi leak nahi mila."
+EN[s_n_bad]="%s problem(s) found. See the [LEAK] lines above."
+HI[s_n_bad]="%s problem mili. Upar [LEAK] wali lines dekho."
+EN[s_note]="(LeakGuard cannot check logins, cookies or a browser fingerprint. Use the test pages above.)"
+HI[s_note]="(Login, cookies aur browser fingerprint LeakGuard check nahi karta. Upar ke test pages use karo.)"
+
+EN[m_title]="Main menu"
+HI[m_title]="Main menu"
+EN[m_1]="Start protection (on)"
+HI[m_1]="Protection chalu karo (on)"
+EN[m_2]="Stop protection (off)"
+HI[m_2]="Protection band karo (off)"
+EN[m_3]="Check status"
+HI[m_3]="Status check karo"
+EN[m_4]="What is hidden and what is not (info)"
+HI[m_4]="Kya chhupta hai aur kya nahi (info)"
+EN[m_5]="Check tools"
+HI[m_5]="Tools check karo"
+EN[m_6]="Start hardened Firefox"
+HI[m_6]="Hardened Firefox chalao"
+EN[m_7]="Language: English / Hinglish"
+HI[m_7]="Language: English / Hinglish"
+EN[m_0]="Exit"
+HI[m_0]="Bahar niklo"
+EN[m_choose]="Choose"
+HI[m_choose]="Chuno"
+EN[m_press]="Press Enter to continue..."
+HI[m_press]="Aage badhne ke liye Enter dabao..."
+EN[m_bad]="Invalid choice"
+HI[m_bad]="Galat choice"
+EN[lang_now]="Language is now: %s"
+HI[lang_now]="Language ab hai: %s"
+EN[lang_name_en]="English"
+HI[lang_name_en]="English"
+EN[lang_name_hi]="Hinglish (Hindi in English letters)"
+HI[lang_name_hi]="Hinglish (Hindi in English letters)"
+
+EN[i_title]="What LeakGuard hides and what it does not"
+HI[i_title]="LeakGuard kya chhupata hai aur kya nahi"
+EN[i_hid]="HIDDEN"
+HI[i_hid]="CHHUPTA HAI"
+EN[i_par]="PARTLY"
+HI[i_par]="KUCH HAD TAK"
+EN[i_not]="NOT HIDDEN"
+HI[i_not]="NAHI CHHUPTA"
+EN[i_h1]="Your real IPv4 (ISP address). Sites see the VPN server IP."
+HI[i_h1]="Tumhara asli IPv4 (ISP ka IP). Sites ko VPN server ka IP dikhta hai."
+EN[i_h2]="Your real IPv6. IPv6 is switched off."
+HI[i_h2]="Tumhara asli IPv6. IPv6 band kar diya jaata hai."
+EN[i_h3]="DNS leaks to your ISP/router. The firewall blocks them."
+HI[i_h3]="ISP/router ko DNS leak. Firewall block karta hai."
+EN[i_h4]="Leaks when the VPN drops. The kill switch blocks everything."
+HI[i_h4]="VPN girne par leak. Kill switch sab block karta hai."
+EN[i_h5]="MAC address and hostname, from the local WiFi/router only (if you chose it)."
+HI[i_h5]="MAC address aur hostname, sirf local WiFi/router se (agar tumne chuna ho)."
+EN[i_h6]="WebRTC IP leak. Fixed in Brave/Chrome/Chromium (policy) and the Firefox profile. Tor Browser already blocks it."
+HI[i_h6]="WebRTC IP leak. Brave/Chrome/Chromium (policy) aur Firefox profile mein fix. Tor Browser pehle se rokta hai."
+EN[i_h7]="Timezone mismatch (IP country vs your clock). Set to UTC (if you chose it)."
+HI[i_h7]="Timezone mismatch (IP ka desh vs tumhari ghadi). UTC ho jaata hai (agar tumne chuna ho)."
+EN[i_p1]="Browser fingerprint. Reduced, not removed: Tor Browser and the Firefox profile help, Brave Strict helps a little, Chrome cannot hide it."
+HI[i_p1]="Browser fingerprint. Kam hota hai, poora nahi hatta: Tor Browser aur Firefox profile madad karte hain, Brave Strict thodi, Chrome chhupa nahi sakta."
+EN[i_n1]="Your VPN provider still sees your real IP and your connection time."
+HI[i_n1]="VPN provider ko abhi bhi tumhara asli IP aur connection time dikhta hai."
+EN[i_n2]="Logins, cookies and accounts (Google, Flipkart, HackerOne) identify you."
+HI[i_n2]="Login, cookies aur accounts (Google, Flipkart, HackerOne) tumhari pehchaan bata dete hain."
+EN[i_n3]="What you do on websites, your writing style, and your own mistakes."
+HI[i_n3]="Websites par tum kya karte ho, tumhara likhne ka style, aur tumhari apni galtiyan."
+EN[i_n4]="Police or large agencies that can legally reach the VPN provider."
+HI[i_n4]="Police ya badi agencies jo VPN provider tak kanooni tareeke se pahunch sakti hain."
+
+EN[usage]="Usage: sudo leakguard [command] [--lang en|hi]\n\n  (no command)  open the menu\n  on            start protection (asks questions, shows a summary, asks to confirm)\n  off           put everything back to normal\n  status        leak check (tunnel, IPv4, IPv6, DNS, firewall, browser)\n  info          what is hidden and what is not\n  check         check that the needed tools are installed\n  firefox       start the hardened Firefox profile\n\nYou start and stop the VPN yourself:\n  sudo leakguard on -> VPN ON -> sudo leakguard status\n  finish: close browser -> VPN OFF -> sudo leakguard off"
+HI[usage]="Use: sudo leakguard [command] [--lang en|hi]\n\n  (koi command nahi)  menu khulega\n  on            protection chalu (sawaal puchta hai, summary dikhata hai, confirm leta hai)\n  off           sab kuch wapas normal\n  status        leak check (tunnel, IPv4, IPv6, DNS, firewall, browser)\n  info          kya chhupta hai aur kya nahi\n  check         zaroori tools install hain ya nahi\n  firefox       hardened Firefox profile chalao\n\nVPN tum khud chalate aur band karte ho:\n  sudo leakguard on -> VPN ON -> sudo leakguard status\n  kaam khatam: browser band -> VPN OFF -> sudo leakguard off"
+
+# t KEY [args...]  ->  text in the chosen language (falls back to English)
+t() {
+  local k="$1" m; shift
+  if [[ $LANG_CODE == hi && -n ${HI[$k]:-} ]]; then m="${HI[$k]}"; else m="${EN[$k]:-$k}"; fi
+  # shellcheck disable=SC2059
+  printf -- "$m" "$@"
+}
+
+# ------------------------------------------------------------------ small helpers
+ok()   { echo "  ${G}[OK]${N}   $*"; }
+warn() { echo "  ${Y}[WARN]${N} $*"; }
+bad()  { echo "  ${R}[LEAK]${N} $*"; }
+info() { echo "${B}${C}==>${N} ${B}$*${N}"; }
+err()  { echo "${R}Error:${N} $*" >&2; }
+hint() { echo "   ${DIM}$*${N}"; }
+
+need_root() {
+  [[ $EUID -eq 0 ]] || { err "$(t need_root "${1:-$CMD}")"; exit 1; }
+}
+
+load_conf() {
+  local l
+  if [[ -r $CONF ]]; then
+    l=$(awk -F= '$1=="LANG_CODE"{print $2; exit}' "$CONF" | tr -d '"[:space:]')
+    [[ $l == en || $l == hi ]] && LANG_CODE="$l"
+  fi
+}
+
+save_lang() { [[ $EUID -eq 0 ]] && printf 'LANG_CODE=%s\n' "$LANG_CODE" > "$CONF"; }
+
+ask_yn() { # ask_yn "question" y|n ["hint"]
+  local q="$1" d="$2" h="${3:-}" a hs
+  [[ $d == y ]] && hs="Y/n" || hs="y/N"
+  [[ -n $h ]] && hint "$h"
+  while true; do
+    read -r -p "$q [$hs]: " a
+    a="${a:-$d}"
+    case "${a,,}" in
+      y|yes|h|haan) return 0 ;;
+      n|no|na|nahi) return 1 ;;
+      *) echo "  y / n" ;;
+    esac
+  done
+}
+
+set_state() { # set_state KEY value
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  touch "$STATE"; chmod 600 "$STATE"
+  sed -i "/^$1=/d" "$STATE"
+  printf '%s=%q\n' "$1" "$2" >> "$STATE"
+}
+
+real_user() { echo "${SUDO_USER:-$(id -un)}"; }
+user_home() { getent passwd "$(real_user)" | cut -d: -f6; }
+
+detect_iface() {
+  local i p n
+  i=$(ip -4 route show default 2>/dev/null \
+      | awk '{for(k=1;k<=NF;k++) if($k=="dev") print $(k+1)}' \
+      | grep -vE '^(tun|tap|wg)' | head -n1)
+  if [[ -z $i ]]; then
+    for p in /sys/class/net/*; do
+      n=${p##*/}
+      [[ -d $p/wireless ]] && { i=$n; break; }
+    done
+  fi
+  echo "$i"
+}
+
+get_nmcon() {
+  local c=""
+  if command -v nmcli >/dev/null 2>&1; then
+    c=$(nmcli -g GENERAL.CONNECTION device show "$1" 2>/dev/null | head -n1)
+  fi
+  [[ $c == "--" ]] && c=""
+  echo "$c"
+}
+
+tun_dev()  { ip -o link show 2>/dev/null | awk -F': ' '$2 ~ /^tun/ {print $2; exit}'; }
+cur_mac()  { cat "/sys/class/net/$IFACE/address" 2>/dev/null; }
+tz_get()   { timedatectl show -p Timezone --value 2>/dev/null; }
+rand_hex() { od -An -N3 -tx1 /dev/urandom | tr -d ' \n'; }
+
+rand_mac() {
+  printf '%02x:%02x:%02x:%02x:%02x:%02x' \
+    $(( (RANDOM % 256 & 0xFE) | 0x02 )) $((RANDOM % 256)) $((RANDOM % 256)) \
+    $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256))
+}
+
+set_mac() {
+  local rc
+  ip link set dev "$IFACE" down
+  ip link set dev "$IFACE" address "$1"; rc=$?
+  ip link set dev "$IFACE" up
+  return $rc
+}
+
+fix_hosts() {
+  sed -i '/^127\.0\.1\.1[[:space:]]/d' /etc/hosts
+  printf '127.0.1.1\t%s\n' "$1" >> /etc/hosts
+}
+
+set_hostname() {
+  hostnamectl set-hostname "$1" 2>/dev/null || hostname "$1" || return 1
+  fix_hosts "$1"
+}
+
+v6_disable() {
+  local k
+  for k in all default "$IFACE"; do sysctl -qw "net.ipv6.conf.$k.disable_ipv6=1"; done
+}
+
+wait_online() {
+  local t=0
+  while ((t < 30)); do
+    if ip -4 addr show dev "$IFACE" 2>/dev/null | grep -q 'inet ' \
+       && ip -4 route show default 2>/dev/null | grep -q .; then
+      return 0
+    fi
+    sleep 1; t=$((t + 1))
+  done
+  return 1
+}
+
+reconnect() {
+  if [[ -n ${NMCON:-} ]]; then
+    nmcli con up "$NMCON" ifname "$IFACE" >/dev/null 2>&1 \
+      || nmcli device connect "$IFACE" >/dev/null 2>&1
+  fi
+  wait_online
+}
+
+# ------------------------------------------------------------------ banner
+show_banner() {
+  printf '%s' "$Y"
+  cat <<'BANNER'
+    __               __   ______                     __
+   / /   ___  ____ _/ /__/ ____/_  ______ __________/ /
+  / /   / _ \/ __ `/ //_/ / __/ / / / __ `/ ___/ __  /
+ / /___/  __/ /_/ / ,< / /_/ / /_/ / /_/ / /  / /_/ /
+/_____/\___/\__,_/_/|_|\____/\__,_/\__,_/_/   \__,_/
+
+BANNER
+  printf '%s' "$N"
+  echo "${C}  v$VERSION${N}  -  $(t tagline)"
+  echo "${M}  $(t disclaimer)${N}"
+  echo
+}
+
+# ------------------------------------------------------------------ tool check
+pkg_for() {
+  case "$1" in
+    ip) echo iproute2 ;;
+    iptables*|ip6tables*) echo iptables ;;
+    sysctl) echo procps ;;
+    getent) echo libc-bin ;;
+    curl) echo curl ;;
+    awk) echo gawk ;;
+    sed) echo sed ;;
+    nmcli) echo network-manager ;;
+    openvpn) echo openvpn ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# check_deps show|quiet  -> sets MISSING_ESS / MISSING_PKGS, returns 1 if an essential tool is missing
+check_deps() {
+  local mode="$1" c n=0 pk
+  MISSING_ESS=""; MISSING_PKGS=""
+  if [[ $mode == show ]]; then info "$(t deps_ess)"; fi
+  for c in "${ESSENTIAL[@]}"; do
+    if command -v "$c" >/dev/null 2>&1; then
+      [[ $mode == show ]] && printf '  %-18s .... %s%s%s\n' "$c" "$G" "$(t ok_word)" "$N"
+    else
+      [[ $mode == show ]] && printf '  %-18s .... %s%s%s\n' "$c" "$R" "$(t miss_word)" "$N"
+      MISSING_ESS+="$c "
+      pk=$(pkg_for "$c")
+      [[ " $MISSING_PKGS " == *" $pk "* ]] || MISSING_PKGS+="$pk "
+    fi
+  done
+  if [[ $mode == show ]]; then
+    echo; info "$(t deps_opt)"
+    for c in "${OPTIONAL[@]}"; do
+      n=$((n + 1))
+      if command -v "$c" >/dev/null 2>&1; then printf '  %-20s .... %s%s%s' "$c" "$G" "$(t ok_word)" "$N"
+      else printf '  %-20s .... %s%s%s' "$c" "$Y" "$(t miss_word)" "$N"; fi
+      if ((n % 2 == 0)); then echo; else printf '   '; fi
+    done
+    ((n % 2)) && echo
+    echo
+    if [[ -z $MISSING_ESS ]]; then echo "${G}$(t deps_ok)${N}"; fi
+  fi
+  [[ -z $MISSING_ESS ]]
+}
+
+install_missing() {
+  # shellcheck disable=SC2086
+  apt-get update -qq && apt-get install -y $MISSING_PKGS && check_deps quiet
+}
+
+# ------------------------------------------------------------------ VPN server details
+add_endpoint() { # add_endpoint host proto port
+  local host="$1" proto="$2" port="$3" ips ip
+  if [[ $host =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    ips="$host"
+  else
+    ips=$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)
+    for ip in $ips; do HOSTMAP+=("$ip $host"); done
+  fi
+  if [[ -z $ips ]]; then warn "$(t vpn_nores "$host")"; return 1; fi
+  for ip in $ips; do ENDPOINTS+=("$ip $proto $port"); done
+}
+
+parse_ovpn() {
+  local f="$1" defproto defport host port proto
+  defproto=$(tr -d '\r' < "$f" | awk '$1=="proto"{print $2; exit}')
+  defport=$(tr -d '\r' < "$f" | awk '$1=="port"{print $2; exit}')
+  defproto="${defproto:-udp}"; defport="${defport:-1194}"
+  if tr -d '\r' < "$f" | grep -qE '^[[:space:]]*http-proxy'; then warn "$(t vpn_proxy)"; fi
+  while read -r host port proto; do
+    [[ -z $host ]] && continue
+    [[ $port =~ ^[0-9]+$ ]] || port="$defport"
+    proto="${proto:-$defproto}"
+    case "$proto" in tcp*) proto=tcp ;; *) proto=udp ;; esac
+    add_endpoint "$host" "$proto" "$port"
+  done < <(tr -d '\r' < "$f" | awk '$1=="remote"{print $2, $3, $4}')
+}
+
+manual_vpn() {
+  local host port proto
+  ENDPOINTS=(); HOSTMAP=()
+  while ((${#ENDPOINTS[@]} == 0)); do
+    read -r -p "   $(t vpn_host): " host
+    [[ -z $host ]] && continue
+    read -r -p "   $(t vpn_port): " port; port="${port:-1194}"
+    read -r -p "   $(t vpn_proto): " proto; proto="${proto:-udp}"
+    case "$proto" in tcp*) proto=tcp ;; *) proto=udp ;; esac
+    add_endpoint "$host" "$proto" "$port"
+  done
+}
+
+pick_vpn() {
+  local p home
+  ENDPOINTS=(); HOSTMAP=(); OVPN_PATH=""
+  echo
+  info "$(t vpn_title)"
+  while true; do
+    read -e -r -p "$(t vpn_path): " p
+    p="${p%\"}"; p="${p#\"}"; p="${p%\'}"; p="${p#\'}"
+    [[ -z $p ]] && break
+    if [[ $p == "~"* ]]; then
+      home=$(user_home)
+      p="${p/#\~/$home}"
+    fi
+    if [[ -f $p ]]; then OVPN_PATH="$p"; break; fi
+    echo "   $(t vpn_nofile "$p")"
+  done
+  [[ -n $OVPN_PATH ]] && parse_ovpn "$OVPN_PATH"
+  ((${#ENDPOINTS[@]} == 0)) && manual_vpn
+  while true; do
+    mapfile -t ENDPOINTS < <(printf '%s\n' "${ENDPOINTS[@]}" | sort -u)
+    echo "   $(t vpn_list)"
+    printf '    - %s\n' "${ENDPOINTS[@]}"
+    ask_yn "   $(t vpn_right)" y && break
+    manual_vpn
+  done
+}
+
+# ------------------------------------------------------------------ firewall
+apply_firewall() {
+  local ip proto port h FWERR=0
+  fw()  { iptables  "$@" || FWERR=1; }
+  fw6() { ip6tables "$@" || FWERR=1; }
+
+  # The VPN server name is resolved from /etc/hosts, so it still works when DNS is blocked
+  sed -i "/$HOSTS_TAG\$/d" /etc/hosts
+  for h in "${HOSTMAP[@]}"; do printf '%s\t%s\n' "${h%% *}" "${h#* } $HOSTS_TAG" >> /etc/hosts; done
+
+  fw -F; fw -X
+  fw -A INPUT  -i lo -j ACCEPT
+  fw -A OUTPUT -o lo -j ACCEPT
+  fw -A OUTPUT -o "$IFACE" -p udp --sport 68 --dport 67 -j ACCEPT   # DHCP
+  fw -A INPUT  -i "$IFACE" -p udp --sport 67 --dport 68 -j ACCEPT
+  while read -r ip proto port; do
+    [[ -z $ip ]] && continue
+    fw -A OUTPUT -o "$IFACE" -d "$ip" -p "$proto" --dport "$port" -j ACCEPT
+    fw -A INPUT  -i "$IFACE" -s "$ip" -p "$proto" --sport "$port" -j ACCEPT
+  done < "$ENDPOINTS_FILE"
+  fw -A OUTPUT -o tun+ -j ACCEPT
+  fw -A INPUT  -i tun+ -j ACCEPT
+  fw -P INPUT DROP; fw -P FORWARD DROP; fw -P OUTPUT DROP
+
+  fw6 -F; fw6 -X
+  fw6 -A INPUT  -i lo -j ACCEPT
+  fw6 -A OUTPUT -o lo -j ACCEPT
+  fw6 -P INPUT DROP; fw6 -P FORWARD DROP; fw6 -P OUTPUT DROP
+  return $FWERR
+}
+
+# ------------------------------------------------------------------ browser module
+write_policy() {
+  mkdir -p "$(dirname "$1")" || return 1
+  printf '{\n  "WebRtcIPHandling": "disable_non_proxied_udp"\n}\n' > "$1" || return 1
+  chmod 644 "$1"
+  POLICY_FILES="${POLICY_FILES:-} $1"
+  set_state POLICY_FILES "${POLICY_FILES# }"
+}
+
+ff_profile_dir() { echo "$(user_home)/.leakguard/firefox-profile"; }
+
+make_ff_profile() {
+  local d; d=$(ff_profile_dir)
+  mkdir -p "$d" || return 1
+  cat > "$d/user.js" <<'FFEOF'
+user_pref("media.peerconnection.enabled", false);
+user_pref("privacy.resistFingerprinting", true);
+user_pref("geo.enabled", false);
+FFEOF
+  chown -R "$(real_user):" "$(dirname "$d")" 2>/dev/null
+  return 0
+}
+
+apply_browser() {
+  POLICY_FILES=""
+  case "$BROWSER" in
+    brave)  write_policy /etc/brave/policies/managed/leakguard.json || return 1 ;;
+    chrome) write_policy /etc/opt/chrome/policies/managed/leakguard.json || return 1
+            write_policy /etc/chromium/policies/managed/leakguard.json   || return 1 ;;
+    firefox) make_ff_profile || return 1 ;;
+  esac
+  return 0
+}
+
+ask_browser() {
+  local a
+  echo "6) $(t q_browser)"
+  printf '  1) Tor Browser\n  2) Brave\n  3) Chrome / Chromium\n  4) Firefox\n  5) %s\n' "$(t b_other_name)"
+  while true; do
+    read -r -p "  [5]: " a; a="${a:-5}"
+    case "$a" in
+      1) BROWSER=tor ;; 2) BROWSER=brave ;; 3) BROWSER=chrome ;;
+      4) BROWSER=firefox ;; 5) BROWSER=other ;; *) continue ;;
+    esac
+    break
+  done
+  hint "$(t "b_$BROWSER")"
+}
+
+cmd_firefox() {
+  local bin d home
+  bin=$(command -v firefox-esr || command -v firefox) || { err "Firefox not found (sudo apt install firefox-esr)"; exit 1; }
+  make_ff_profile || { err "Could not create the Firefox profile"; exit 1; }
+  d=$(ff_profile_dir); home=$(user_home)
+  if [[ $EUID -eq 0 && -n ${SUDO_USER:-} ]]; then
+    nohup sudo -u "$SUDO_USER" env DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-$home/.Xauthority}" \
+      "$bin" --no-remote --profile "$d" >/dev/null 2>&1 &
+  else
+    nohup "$bin" --no-remote --profile "$d" >/dev/null 2>&1 &
+  fi
+  echo "Firefox: $d"
+}
+
+# ------------------------------------------------------------------ restore / rollback
+restore_all() {
+  local reconf=0 f
+  if [[ ${CHG_FW:-0} == 1 ]]; then
+    if [[ -s $IPT_BAK ]]; then
+      iptables-restore < "$IPT_BAK"
+    else
+      iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -P OUTPUT ACCEPT; iptables -F
+    fi
+    if [[ -s $IP6T_BAK ]]; then
+      ip6tables-restore < "$IP6T_BAK"
+    else
+      ip6tables -P INPUT ACCEPT; ip6tables -P FORWARD ACCEPT; ip6tables -P OUTPUT ACCEPT; ip6tables -F
+    fi
+    sed -i "/$HOSTS_TAG\$/d" /etc/hosts
+    ok "$(t r_fw)"
+  fi
+  if [[ ${CHG_BROWSER:-0} == 1 ]]; then
+    for f in ${POLICY_FILES:-}; do rm -f "$f"; done
+    ok "$(t r_br)"
+  fi
+  if [[ ${CHG_V6:-0} == 1 ]]; then
+    sysctl -qw "net.ipv6.conf.all.disable_ipv6=${ORIG_V6_ALL:-0}"
+    sysctl -qw "net.ipv6.conf.default.disable_ipv6=${ORIG_V6_DEF:-0}"
+    sysctl -qw "net.ipv6.conf.$IFACE.disable_ipv6=${ORIG_V6_IF:-0}"
+    if [[ -n ${NMCON:-} && -n ${ORIG_NM_V6:-} ]]; then
+      nmcli con mod "$NMCON" ipv6.method "$ORIG_NM_V6" >/dev/null 2>&1
+    fi
+    reconf=1
+    ok "$(t r_v6)"
+  fi
+  if [[ ${CHG_TZ:-0} == 1 && -n ${ORIG_TZ:-} ]]; then
+    timedatectl set-timezone "$ORIG_TZ" && ok "$(t r_tz "$ORIG_TZ")"
+  fi
+  if [[ ${CHG_HOST:-0} == 1 && -n ${ORIG_HOST:-} ]]; then
+    set_hostname "$ORIG_HOST" && ok "$(t r_host "$ORIG_HOST")"
+  fi
+  if [[ ${CHG_MAC:-0} == 1 && -n ${ORIG_MAC:-} ]]; then
+    set_mac "$ORIG_MAC" && ok "$(t r_mac "$ORIG_MAC")"
+    reconf=1
+  fi
+  if ((reconf)); then
+    info "$(t reconnecting)"
+    reconnect || warn "$(t r_recon_fail "${NMCON:-}")"
+  fi
+  rm -rf "$STATE_DIR"
+}
+
+on_fail() {
+  trap - INT TERM
+  echo; err "$(t rollback "$1")"
+  [[ -f $STATE ]] && source "$STATE"
+  restore_all
+  exit 1
+}
+
+# ------------------------------------------------------------------ ON
+cmd_on() {
+  local x
+  need_root on
+  show_banner
+  if ! check_deps quiet; then
+    err "$(t deps_missing "$MISSING_ESS")"
+    if ask_yn "$(t deps_install_q)" y && install_missing; then :; else exit 1; fi
+  fi
+  if [[ -f $STATE ]]; then err "$(t active_already)"; exit 1; fi
+  if [[ -f /var/lib/anon/state.env ]]; then err "$(t old_anon)"; exit 1; fi
+  if pgrep -x openvpn >/dev/null 2>&1 || [[ -n $(tun_dev) ]]; then err "$(t vpn_running)"; exit 1; fi
+
+  IFACE=$(detect_iface)
+  read -e -r -p "$(t iface_prompt) [${IFACE:-wlan0}]: " x
+  IFACE="${x:-${IFACE:-wlan0}}"
+  [[ -d /sys/class/net/$IFACE ]] || { err "$(t iface_missing "$IFACE")"; exit 1; }
+  NMCON=$(get_nmcon "$IFACE")
+
+  echo
+  info "$(t questions)"
+  ask_yn "1) $(t q_mac)"  n "$(t h_mac)"  && DO_MAC=1  || DO_MAC=0
+  ask_yn "2) $(t q_host)" y "$(t h_host)" && DO_HOST=1 || DO_HOST=0
+  ask_yn "3) $(t q_v6)"   y "$(t h_v6)"   && DO_V6=1   || DO_V6=0
+  ask_yn "4) $(t q_fw)"   y "$(t h_fw)"   && DO_FW=1   || DO_FW=0
+  DO_TZ=0
+  if command -v timedatectl >/dev/null 2>&1; then
+    ask_yn "5) $(t q_tz)" y "$(t h_tz)" && DO_TZ=1
+  fi
+  ask_browser
+
+  ENDPOINTS=(); HOSTMAP=(); OVPN_PATH=""
+  if ((DO_FW)); then pick_vpn; fi
+
+  echo
+  echo "${B}--- $(t sum_title) ---${N}"
+  echo "  $(t sum_iface "$IFACE${NMCON:+ ($NMCON)}")"
+  ((DO_MAC))  && echo "  - $(t sum_mac_y)"  || echo "  - $(t sum_mac_n)"
+  ((DO_HOST)) && echo "  - $(t sum_host_y)" || echo "  - $(t sum_host_n)"
+  ((DO_V6))   && echo "  - $(t sum_v6_y)"   || echo "  - $(t sum_v6_n)"
+  ((DO_FW))   && echo "  - $(t sum_fw_y)"   || echo "  - $(t sum_fw_n)"
+  ((DO_TZ))   && echo "  - $(t sum_tz_y)"   || echo "  - $(t sum_tz_n)"
+  echo "  - $(t sum_br "$BROWSER")"
+  if [[ -z $NMCON ]] && ((DO_MAC || DO_HOST || DO_V6)); then warn "$(t sum_nm_warn)"; fi
+  echo
+  ask_yn "$(t proceed)" n || { echo "$(t cancelled)"; exit 0; }
+
+  # ---- apply (every change is saved first so rollback can undo it)
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  : > "$STATE"; chmod 600 "$STATE"
+  ORIG_HOST=$(hostname); ORIG_MAC=$(cur_mac); ORIG_TZ=$(tz_get)
+  set_state ACTIVE 1
+  set_state SINCE "$(date '+%F %T')"
+  set_state IFACE "$IFACE"
+  set_state NMCON "$NMCON"
+  set_state OVPN_PATH "$OVPN_PATH"
+  set_state BROWSER "$BROWSER"
+  set_state ORIG_HOST "$ORIG_HOST"
+  set_state ORIG_MAC "$ORIG_MAC"
+  set_state ORIG_TZ "$ORIG_TZ"
+  set_state ORIG_V6_ALL "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)"
+  set_state ORIG_V6_DEF "$(sysctl -n net.ipv6.conf.default.disable_ipv6 2>/dev/null)"
+  set_state ORIG_V6_IF  "$(sysctl -n "net.ipv6.conf.$IFACE.disable_ipv6" 2>/dev/null)"
+  [[ -n $NMCON ]] && set_state ORIG_NM_V6 "$(nmcli -g ipv6.method con show "$NMCON" 2>/dev/null)"
+  printf '%s\n' "${ENDPOINTS[@]}" > "$ENDPOINTS_FILE"
+  trap 'on_fail "$(t fail_ctrlc)"' INT TERM
+
+  if ((DO_FW)); then
+    iptables-save  > "$IPT_BAK"  || on_fail "$(t fail_bak)"
+    ip6tables-save > "$IP6T_BAK" || on_fail "$(t fail_bak)"
+  fi
+  if ((DO_HOST)); then
+    NEW_HOST="pc-$(rand_hex)"
+    set_state CHG_HOST 1
+    set_hostname "$NEW_HOST" || on_fail "$(t fail_host)"
+    ok "$(t a_host "$ORIG_HOST" "$NEW_HOST")"
+  fi
+  if ((DO_MAC)); then
+    NEW_MAC=$(rand_mac)
+    set_state CHG_MAC 1
+    set_mac "$NEW_MAC" || on_fail "$(t fail_mac)"
+  fi
+  if ((DO_V6)); then
+    set_state CHG_V6 1
+    [[ -n $NMCON ]] && nmcli con mod "$NMCON" ipv6.method disabled >/dev/null 2>&1
+    v6_disable
+  fi
+  if ((DO_MAC || DO_HOST || DO_V6)); then
+    info "$(t reconnecting)"
+    reconnect || on_fail "$(t recon_fail)"
+  fi
+  if ((DO_MAC)); then
+    if [[ $(cur_mac) == "$NEW_MAC" ]]; then ok "$(t a_mac "$ORIG_MAC" "$NEW_MAC")"
+    else warn "$(t a_mac_warn "$(cur_mac)")"; fi
+  fi
+  if ((DO_V6)); then
+    if ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q inet6; then warn "$(t a_v6_warn)"
+    else ok "$(t a_v6)"; fi
+  fi
+  if ((DO_TZ)); then
+    set_state CHG_TZ 1
+    timedatectl set-timezone UTC && ok "$(t a_tz "${ORIG_TZ:-?}")"
+  fi
+  case "$BROWSER" in
+    brave|chrome|firefox)
+      set_state CHG_BROWSER 1
+      apply_browser || on_fail "$(t fail_br)"
+      ok "$(t a_br "$BROWSER")" ;;
+    *) ok "$(t a_br_none)" ;;
+  esac
+  if ((DO_FW)); then
+    set_state CHG_FW 1
+    apply_firewall || on_fail "$(t fail_fw)"
+    ok "$(t a_fw)"
+  fi
+
+  trap - INT TERM
+  echo
+  echo "${G}${B}$(t on_done)${N}"
+  echo "$(t next_vpn)"
+  echo "$(t next_status)"
+  [[ $BROWSER == firefox ]] && echo "$(t next_firefox)"
+  echo "$(t next_off)"
+  echo
+  echo "${DIM}$(t note_terminal)${N}"
+}
+
+# ------------------------------------------------------------------ OFF
+cmd_off() {
+  need_root off
+  show_banner
+  if [[ ! -f $STATE ]]; then
+    warn "$(t off_nostate)"
+    if command -v iptables >/dev/null 2>&1 && iptables -S 2>/dev/null | grep -q '^-P OUTPUT DROP'; then
+      warn "$(t off_fw_drop)"
+      if ask_yn "$(t off_fw_q)" n; then
+        iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -P OUTPUT ACCEPT; iptables -F
+        ip6tables -P INPUT ACCEPT; ip6tables -P FORWARD ACCEPT; ip6tables -P OUTPUT ACCEPT; ip6tables -F
+        sed -i "/$HOSTS_TAG\$/d" /etc/hosts
+        ok "$(t off_fw_done)"
+      fi
+    fi
+    exit 0
+  fi
+  source "$STATE"
+  if pgrep -x openvpn >/dev/null 2>&1; then
+    warn "$(t off_vpn)"
+    ask_yn "$(t off_cont)" n || { echo "$(t cancel)"; exit 0; }
+  fi
+  info "$(t off_wait)"
+  restore_all
+  echo
+  echo "${G}${B}$(t off_done)${N}"
+}
+
+# ------------------------------------------------------------------ STATUS
+cmd_status() {
+  need_root status
+  check_deps quiet || { err "$(t deps_missing "$MISSING_ESS")"; exit 1; }
+  local tun ip4 ip6 ns gw bads=0 fwon=0 f
+  [[ -f $STATE ]] && source "$STATE"
+  IFACE="${IFACE:-$(detect_iface)}"
+
+  echo
+  echo "${B}=== $(t s_title) ===${N}"
+  if [[ -f $STATE ]]; then echo "$(t s_mode_on "$SINCE")"; else echo "$(t s_mode_off)"; fi
+  echo "$(t s_iface "${IFACE:-?}")"
+
+  echo; info "$(t s_vpn)"
+  tun=$(tun_dev)
+  if [[ -n $tun ]]; then
+    ok "$(t s_tun_up "$tun")"
+    if ip route get 1.1.1.1 2>/dev/null | grep -q "dev tun"; then ok "$(t s_route_ok)"
+    else bad "$(t s_route_bad)"; bads=$((bads + 1)); fi
+  else
+    warn "$(t s_tun_none)"
+  fi
+
+  echo; info "$(t s_ip)"
+  if [[ -n $tun ]]; then
+    ip4=$(curl -4 -s --max-time 8 https://ifconfig.me 2>/dev/null)
+    if [[ -z $ip4 ]]; then warn "$(t s_ip4_none)"
+    elif grep -q "^$ip4 " "$ENDPOINTS_FILE" 2>/dev/null; then ok "$(t s_ip4_srv "$ip4")"
+    else warn "$(t s_ip4_diff "$ip4")"; fi
+  else
+    warn "$(t s_ip4_wait)"
+  fi
+  ip6=$(curl -6 -s --max-time 6 https://ifconfig.me 2>/dev/null)
+  if [[ -n $ip6 ]]; then bad "$(t s_ip6_leak "$ip6")"; bads=$((bads + 1)); else ok "$(t s_ip6_ok)"; fi
+  if [[ -n $IFACE ]] && ip -6 addr show dev "$IFACE" scope global 2>/dev/null | grep -q inet6; then
+    bad "$(t s_g6_bad "$IFACE")"; bads=$((bads + 1))
+  else ok "$(t s_g6_none)"; fi
+
+  echo; info "$(t s_dns)"
+  ns=$(awk '$1=="nameserver"{print $2}' /etc/resolv.conf 2>/dev/null | paste -sd' ')
+  echo "  $(t s_ns "${ns:-none}")"
+  gw=$(ip -4 route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}')
+  iptables -S 2>/dev/null | grep -q '^-P OUTPUT DROP' && fwon=1
+  if [[ -n $tun ]]; then
+    if timeout 6 getent hosts example.com >/dev/null 2>&1; then
+      ok "$(t s_dns_ok)"
+      if ((!fwon)) && [[ -n $gw && " $ns " == *" $gw "* ]]; then
+        bad "$(t s_dns_router "$gw")"; bads=$((bads + 1))
+      fi
+    else
+      warn "$(t s_dns_fail)"
+    fi
+  else
+    warn "$(t s_dns_wait)"
+  fi
+
+  echo; info "$(t s_fwt)"
+  if ((fwon)); then ok "$(t s_fw_on)"; else warn "$(t s_fw_off)"; fi
+  if ip6tables -S 2>/dev/null | grep -q '^-P OUTPUT DROP'; then ok "$(t s_fw6_on)"; else warn "$(t s_fw6_off)"; fi
+  if [[ $(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null) == 1 ]]; then ok "$(t s_v6sys_on)"; else warn "$(t s_v6sys_off)"; fi
+  if [[ -f $STATE && ${CHG_FW:-0} == 1 ]] && ((!fwon)); then warn "$(t s_reboot)"; fi
+
+  echo; info "$(t s_macname)"
+  echo "  $(t s_mac "$(cur_mac)") ${ORIG_MAC:+$(t s_orig "$ORIG_MAC")}"
+  echo "  $(t s_host "$(hostname)") ${ORIG_HOST:+$(t s_orig "$ORIG_HOST")}"
+  echo "  $(t s_tz "$(tz_get)") ${ORIG_TZ:+$(t s_orig "$ORIG_TZ")}"
+
+  echo; info "$(t s_browser)"
+  if [[ -f $STATE ]]; then
+    case "${BROWSER:-other}" in
+      tor) ok "$(t s_br_tor)" ;;
+      brave|chrome)
+        for f in ${POLICY_FILES:-}; do
+          if [[ -f $f ]]; then ok "$(t s_br_pol "$f")"; else warn "$(t s_br_nopol "$f")"; fi
+        done
+        warn "$(t "s_br_fp_$BROWSER")" ;;
+      firefox)
+        if [[ -f "$(ff_profile_dir)/user.js" ]]; then ok "$(t s_br_ff)"; else warn "$(t s_br_nopol "$(ff_profile_dir)")"; fi ;;
+      *) warn "$(t s_br_other)" ;;
+    esac
+  else
+    warn "$(t s_br_other)"
+  fi
+  echo "  $(t s_tests)"
+  echo "    https://browserleaks.com/webrtc"
+  echo "    https://coveryourtracks.eff.org"
+  echo "    https://check.torproject.org  (Tor Browser)"
+
+  echo
+  if ((bads == 0)); then echo "${G}${B}$(t s_all_ok)${N}"
+  else echo "${R}${B}$(t s_n_bad "$bads")${N}"; fi
+  echo "${DIM}$(t s_note)${N}"
+}
+
+# ------------------------------------------------------------------ INFO / CHECK
+cmd_info() {
+  local i
+  show_banner
+  echo "${B}$(t i_title)${N}"
+  echo
+  for i in 1 2 3 4 5 6 7; do echo "  ${G}[$(t i_hid)]${N} $(t "i_h$i")"; done
+  echo
+  echo "  ${Y}[$(t i_par)]${N} $(t i_p1)"
+  echo
+  for i in 1 2 3 4; do echo "  ${R}[$(t i_not)]${N} $(t "i_n$i")"; done
+  echo
+}
+
+cmd_check() {
+  show_banner
+  check_deps show || true
+}
+
+# ------------------------------------------------------------------ MENU
+set_lang() {
+  if [[ $LANG_CODE == en ]]; then LANG_CODE=hi; else LANG_CODE=en; fi
+  save_lang
+  echo "$(t lang_now "$(t "lang_name_$LANG_CODE")")"
+}
+
+menu() {
+  local c
+  need_root menu
+  while true; do
+    [[ -t 1 ]] && clear
+    show_banner
+    echo "${B}$(t m_title)${N}"
+    echo "  1) $(t m_1)"
+    echo "  2) $(t m_2)"
+    echo "  3) $(t m_3)"
+    echo "  4) $(t m_4)"
+    echo "  5) $(t m_5)"
+    echo "  6) $(t m_6)"
+    echo "  7) $(t m_7)"
+    echo "  0) $(t m_0)"
+    echo
+    read -r -p "$(t m_choose): " c
+    case "$c" in
+      1) ( CMD=on;     cmd_on )     ;;
+      2) ( CMD=off;    cmd_off )    ;;
+      3) ( CMD=status; cmd_status ) ;;
+      4) cmd_info ;;
+      5) cmd_check ;;
+      6) ( cmd_firefox ) ;;
+      7) set_lang ;;
+      0) exit 0 ;;
+      *) echo "$(t m_bad)" ;;
+    esac
+    echo; read -r -p "$(t m_press)" _
+  done
+}
+
+# ------------------------------------------------------------------ main
+show_usage() { printf '%s\n' "$(t usage)"; }
+
+main() {
+  local lang_arg=""
+  load_conf
+  while (($#)); do
+    case "$1" in
+      --lang)       lang_arg="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+      --lang=*)     lang_arg="${1#--lang=}"; shift ;;
+      -h|--help|help) CMD=help; shift ;;
+      -v|--version) CMD=version; shift ;;
+      on|off|status|info|check|firefox|menu) CMD="$1"; shift ;;
+      *) echo "Unknown option: $1" >&2; show_usage; exit 1 ;;
+    esac
+  done
+  if [[ -n $lang_arg ]]; then
+    case "$lang_arg" in
+      en|hi) LANG_CODE="$lang_arg"; save_lang ;;
+      *) echo "Language must be en or hi" >&2; exit 1 ;;
+    esac
+  fi
+  case "$CMD" in
+    on)      cmd_on ;;
+    off)     cmd_off ;;
+    status)  cmd_status ;;
+    info)    cmd_info ;;
+    check)   cmd_check ;;
+    firefox) cmd_firefox ;;
+    menu)    menu ;;
+    version) echo "leakguard $VERSION" ;;
+    help)    show_usage ;;
+    "")      if [[ $EUID -eq 0 && -t 0 ]]; then menu; else show_usage; fi ;;
+  esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
