@@ -121,3 +121,11 @@ Issues and pull requests are welcome, especially: WireGuard support, more distro
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Author
+
+Yuvraj Singh - [github.com/yuvrajdev69](https://github.com/yuvrajdev69)
+
+## Author
+
+Yuvraj Singh - [github.com/yuvrajdev69](https://github.com/yuvrajdev69)

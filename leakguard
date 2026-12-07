@@ -12,6 +12,7 @@
 # shellcheck disable=SC1090,SC2034,SC2005
 
 VERSION="0.1.0"
+AUTHOR="Yuvraj Singh (github.com/yuvrajdev69)"
 STATE_DIR="/var/lib/leakguard"
 STATE="$STATE_DIR/state.env"
 ENDPOINTS_FILE="$STATE_DIR/endpoints"
@@ -554,6 +555,7 @@ show_banner() {
 BANNER
   printf '%s' "$N"
   echo "${C}  v$VERSION${N}  -  $(t tagline)"
+  echo "${DIM}  by $AUTHOR${N}"
   echo "${M}  $(t disclaimer)${N}"
   echo
 }
@@ -1164,7 +1166,7 @@ main() {
     check)   cmd_check ;;
     firefox) cmd_firefox ;;
     menu)    menu ;;
-    version) echo "leakguard $VERSION" ;;
+    version) echo "leakguard $VERSION - by $AUTHOR" ;;
     help)    show_usage ;;
     "")      if [[ $EUID -eq 0 && -t 0 ]]; then menu; else show_usage; fi ;;
   esac
